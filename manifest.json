@@ -1,7 +1,7 @@
 {
     "display_name": "MSSP Provider",
     "author": "lin998-p",
-    "version": "1.3.2",
+    "version": "1.3.3",
     "homePage": "https://github.com/lin998-p/SillyTavern-MSSP",
     "js": "index.js",
     "loading_order": 100,
