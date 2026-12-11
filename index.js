@@ -493,7 +493,7 @@ async function readJsonBody(init) {
 }
 
 /** 把一条 OpenAI 形状的请求翻译成 MMSP 调用，再按 OpenAI 形状回包。 */
-async function respondWithMMSP(body, authorization, signal) {
+async function respondWithMMSP(body, authorization, signal, viaTavern = false) {
     const base = getBaseUrl();
     const model = body.model || body.custom_model || 'unknown';
     const requestId = `chatcmpl-mssp-${Date.now().toString(36)}`;
@@ -502,7 +502,11 @@ async function respondWithMMSP(body, authorization, signal) {
     notifyStart(model);
 
     const mmspBody = buildMMSPRequest(body);
-    console.debug(`${LOG_PREFIX} → MMSP ${base}/stream`, mmspBody);
+    // TauriTavern 的 WebView 直连外部接口会被 CORS 拦掉（Failed to fetch），改走它内置的代理。
+    const target = viaTavern
+        ? `/proxy/${encodeURIComponent(`${base}/stream`)}`
+        : `${base}/stream`;
+    console.debug(`${LOG_PREFIX} → MMSP ${target}`, mmspBody);
 
     // 某些 WebView 会静默挂起跨域请求，这里加超时与异常兜底，避免界面一直没反应。
     const controller = new AbortController();
@@ -513,7 +517,7 @@ async function respondWithMMSP(body, authorization, signal) {
 
     let upstream;
     try {
-        upstream = await originalFetch(`${base}/stream`, {
+        upstream = await originalFetch(target, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -525,7 +529,7 @@ async function respondWithMMSP(body, authorization, signal) {
         });
     } catch (error) {
         clearTimeout(timer);
-        const message = `MMSP 请求失败（${base}/stream）：${error?.message || error}`;
+        const message = `MMSP 请求失败（${target}）：${error?.message || error}`;
         console.error(`${LOG_PREFIX} ${message}`, error);
         try {
             globalThis.toastr?.error?.(message, 'MSSP', { timeOut: 20000 });
@@ -600,7 +604,7 @@ async function handleInternalGenerate(url, init) {
         return jsonErrorResponse(401, hint);
     }
     console.debug(`${LOG_PREFIX} 接手 TauriTavern 内部请求，custom_url=${body.custom_url}`);
-    return respondWithMMSP(body, authorization, init?.signal);
+    return respondWithMMSP(body, authorization, init?.signal, true);
 }
 
 /** TauriTavern 的模型列表请求也走内部路由，MMSP 的 /models 恰好是 OpenAI 列表格式。 */
@@ -620,7 +624,8 @@ async function handleInternalStatus(url, init) {
         return originalFetch(url, init);
     }
     try {
-        const response = await originalFetch(`${getBaseUrl()}/models`, {
+        const modelsUrl = `${getBaseUrl()}/models`;
+        const response = await originalFetch(`/proxy/${encodeURIComponent(modelsUrl)}`, {
             headers: { Authorization: authorization },
         });
         if (!response.ok) {
