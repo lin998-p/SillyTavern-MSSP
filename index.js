@@ -207,6 +207,52 @@ function makeChunk(id, model, created, delta, finishReason, usage) {
 }
 
 /**
+ * 标准 SSE 分帧：一条事件的数据行可能被拆成多行，必须按空行切分再拼接。
+ * @param {(payload: string) => (boolean|void)} onPayload 返回 false 表示终止
+ */
+function createSSEParser(onPayload) {
+    let buffer = '';
+    let dataLines = [];
+
+    const dispatch = () => {
+        if (!dataLines.length) {
+            return true;
+        }
+        const payload = dataLines.join('\n');
+        dataLines = [];
+        return onPayload(payload) !== false;
+    };
+
+    return {
+        feed(text) {
+            buffer += text;
+            let index = buffer.indexOf('\n');
+            while (index >= 0) {
+                const line = buffer.slice(0, index).replace(/\r$/, '');
+                buffer = buffer.slice(index + 1);
+                if (line === '') {
+                    if (!dispatch()) {
+                        return false;
+                    }
+                } else if (line.startsWith('data:')) {
+                    dataLines.push(line.slice(5).replace(/^ /, ''));
+                }
+                index = buffer.indexOf('\n');
+            }
+            return true;
+        },
+        flush() {
+            const tail = buffer.replace(/\r$/, '');
+            buffer = '';
+            if (tail.startsWith('data:')) {
+                dataLines.push(tail.slice(5).replace(/^ /, ''));
+            }
+            return dispatch();
+        },
+    };
+}
+
+/**
  * 把 MMSP 事件流翻译成 OpenAI SSE 文本流。
  * 只把 text.delta / thinking.delta 当作增量，text.done 仅在整条消息没有出过增量时兜底。
  * @param {ReadableStream<Uint8Array>} readable MMSP 的响应体
@@ -222,18 +268,18 @@ export function translateMMSPStream(readable, options) {
     return new ReadableStream({
         async start(controller) {
             const reader = readable.getReader();
-            let buffer = '';
             let emittedText = false;
             let finishReason = 'stop';
             let usage = null;
             let rawSample = '';
+            let finished = false;
             const doneItems = [];
 
             const push = (chunk) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
 
             const handleEvent = (event) => {
                 const kind = event?.event_type || event?.type;
-                if (kind === 'stop' || kind === 'done' || kind === 'finish' || kind === 'error') {
+                if (kind === 'stop' || kind === 'done' || kind === 'finish') {
                     finishReason = toOpenAIFinishReason(event.finish_reason || event.stop_reason);
                     usage = toOpenAIUsage(event.usage_metadata || event.usage) || usage;
                     return false;
@@ -267,60 +313,52 @@ export function translateMMSPStream(readable, options) {
                 return true;
             };
 
+            const parser = createSSEParser((payload) => {
+                if (payload === '[DONE]') {
+                    finished = true;
+                    return false;
+                }
+                let event = null;
+                try {
+                    event = JSON.parse(payload);
+                } catch {
+                    console.warn(`${LOG_PREFIX} 无法解析的 MMSP 事件：`, payload);
+                    return true;
+                }
+                if (!handleEvent(event)) {
+                    finished = true;
+                    return false;
+                }
+                return true;
+            });
+
             try {
-                let finished = false;
                 while (!finished) {
                     const { done, value } = await reader.read();
                     if (done) {
                         break;
                     }
                     const decoded = decoder.decode(value, { stream: true });
-                    if (rawSample.length < 1500) {
+                    if (rawSample.length < 2000) {
                         rawSample += decoded;
                     }
-                    buffer += decoded;
-                    let index = buffer.indexOf('\n');
-                    while (index >= 0) {
-                        const line = buffer.slice(0, index).replace(/\r$/, '');
-                        buffer = buffer.slice(index + 1);
-                        index = buffer.indexOf('\n');
-                        const payload = parseSSELine(line);
-                        if (payload === null) {
-                            continue;
-                        }
-                        if (payload === '[DONE]') {
-                            finished = true;
-                            break;
-                        }
-                        let event = null;
-                        try {
-                            event = JSON.parse(payload);
-                        } catch {
-                            console.warn(`${LOG_PREFIX} 无法解析的 MMSP 事件：`, payload);
-                            continue;
-                        }
-                        if (!handleEvent(event)) {
-                            finished = true;
-                            break;
-                        }
+                    if (!parser.feed(decoded)) {
+                        break;
                     }
+                }
+                if (!finished) {
+                    parser.flush();
                 }
 
                 // 整条消息没有任何增量时（例如只给出完整项），用拼接后的完整文本补一次。
                 if (!emittedText && doneItems.length) {
+                    emittedText = true;
                     push(makeChunk(id, model, created, { content: doneItems.join('') }, null, null));
                 }
-                // 一个字的文本都没解析出来：把服务端原始片段抛到界面上，便于定位协议差异。
-                if (!emittedText && !doneItems.length) {
-                    try {
-                        globalThis.toastr?.error?.(
-                            `MMSP 未返回可识别的文本，原始响应片段：${rawSample.slice(0, 700) || '（空响应）'}`,
-                            'MSSP',
-                            { timeOut: 60000 },
-                        );
-                    } catch {
-                        // 忽略
-                    }
+                // 仍然没有文本：把服务端原始内容直接写进回复，便于定位协议差异。
+                if (!emittedText) {
+                    const sample = rawSample.trim() || '（MMSP 返回了空响应体）';
+                    push(makeChunk(id, model, created, { content: `【MMSP 未解析出文本，原始响应如下】\n${sample.slice(0, 1500)}` }, null, null));
                 }
                 push(makeChunk(id, model, created, {}, finishReason, includeUsage ? usage : null));
                 controller.enqueue(encoder.encode('data: [DONE]\n\n'));
@@ -341,51 +379,61 @@ export function translateMMSPStream(readable, options) {
 export async function collectMMSPCompletion(readable, { id, model }) {
     const reader = readable.getReader();
     const decoder = new TextDecoder();
-    let buffer = '';
     let text = '';
     let finishReason = 'stop';
     let usage = null;
+    let rawSample = '';
     let finished = false;
+
+    const parser = createSSEParser((payload) => {
+        if (payload === '[DONE]') {
+            finished = true;
+            return false;
+        }
+        let event = null;
+        try {
+            event = JSON.parse(payload);
+        } catch {
+            return true;
+        }
+        const kind = event?.event_type || event?.type;
+        if (kind === 'stop' || kind === 'done' || kind === 'finish') {
+            finishReason = toOpenAIFinishReason(event.finish_reason || event.stop_reason);
+            usage = toOpenAIUsage(event.usage_metadata || event.usage) || usage;
+            finished = true;
+            return false;
+        }
+        for (const item of event?.content_items || []) {
+            if (item?.type === 'text.delta' && item.text) {
+                text += item.text;
+            } else if (item?.type === 'text.done' && item.text && !text) {
+                text = item.text;
+            }
+        }
+        if (!text) {
+            text = looseText(event);
+        }
+        return true;
+    });
 
     while (!finished) {
         const { done, value } = await reader.read();
         if (done) {
             break;
         }
-        buffer += decoder.decode(value, { stream: true });
-        let index = buffer.indexOf('\n');
-        while (index >= 0) {
-            const line = buffer.slice(0, index).replace(/\r$/, '');
-            buffer = buffer.slice(index + 1);
-            index = buffer.indexOf('\n');
-            const payload = parseSSELine(line);
-            if (payload === null) {
-                continue;
-            }
-            if (payload === '[DONE]') {
-                finished = true;
-                break;
-            }
-            let event = null;
-            try {
-                event = JSON.parse(payload);
-            } catch {
-                continue;
-            }
-            if (event?.event_type === 'stop') {
-                finishReason = toOpenAIFinishReason(event.finish_reason);
-                usage = toOpenAIUsage(event.usage_metadata) || usage;
-                finished = true;
-                break;
-            }
-            for (const item of event?.content_items || []) {
-                if (item?.type === 'text.delta' && item.text) {
-                    text += item.text;
-                } else if (item?.type === 'text.done' && item.text && !text) {
-                    text = item.text;
-                }
-            }
+        const decoded = decoder.decode(value, { stream: true });
+        if (rawSample.length < 2000) {
+            rawSample += decoded;
         }
+        if (!parser.feed(decoded)) {
+            break;
+        }
+    }
+    if (!finished) {
+        parser.flush();
+    }
+    if (!text) {
+        text = `【MMSP 未解析出文本，原始响应如下】\n${(rawSample.trim() || '（MMSP 返回了空响应体）').slice(0, 1500)}`;
     }
 
     return {
