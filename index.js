@@ -488,17 +488,46 @@ function uninstallFetchShim() {
 
 // ===== 生命周期 =====
 
+/** 在提供方卡片里显示翻译层的运行状态，方便打不开控制台的客户端确认。 */
+function renderStatus() {
+    try {
+        const { customProviders } = SillyTavern.getContext();
+        const slot = document.getElementById('custom_provider_extension_settings');
+        if (!slot || slot.childElementCount || !registration || customProviders?.active() !== registration.id) {
+            return;
+        }
+        const line = document.createElement('div');
+        line.className = 'mssp-status';
+        line.style.cssText = 'opacity:.8;font-size:90%;padding:4px 0;';
+        line.textContent = `MMSP 协议翻译：${originalFetch ? '已启用' : '未启用'} · 目标 ${getBaseUrl()}/stream`;
+        slot.append(line);
+    } catch {
+        // 界面区域不存在时忽略
+    }
+}
+
 /** activate 与 enable 都可能触发，重复注册必须无害。 */
 export function onActivate() {
     installFetchShim();
+
+    try {
+        globalThis.toastr?.info?.(`MSSP 扩展已加载，协议翻译${originalFetch ? '已启用' : '未启用'}`, 'MSSP', { timeOut: 4000 });
+    } catch {
+        // 忽略
+    }
 
     if (registration) {
         return;
     }
 
-    const { customProviders } = SillyTavern.getContext();
+    const { customProviders, eventSource, eventTypes } = SillyTavern.getContext();
     if (!customProviders || customProviders.apiVersion !== 1) {
         console.warn(`${LOG_PREFIX} 当前 SillyTavern 不支持自定义提供方（API 版本 1），未添加 MSSP 来源；仍可用 Custom (OpenAI-compatible) 手动填 ${MMSP_BASE}，翻译照常生效。`);
+        try {
+            globalThis.toastr?.warning?.('当前版本不支持自定义提供方，请在来源里选 Custom (OpenAI-compatible) 并填入 MSSP 地址', 'MSSP');
+        } catch {
+            // 忽略
+        }
         return;
     }
 
@@ -512,12 +541,25 @@ export function onActivate() {
         });
     } catch (error) {
         console.error(`${LOG_PREFIX} 注册提供方失败：`, error);
+        return;
     }
+
+    eventSource.on(eventTypes.CUSTOM_CONNECTION_CHANGED, renderStatus);
+    eventSource.on(eventTypes.CHATCOMPLETION_SOURCE_CHANGED, renderStatus);
+    renderStatus();
 }
 
 /** disable、delete、clean 都会触发。 */
 export function onDisable() {
     uninstallFetchShim();
+
+    try {
+        const { eventSource, eventTypes } = SillyTavern.getContext();
+        eventSource.removeListener(eventTypes.CUSTOM_CONNECTION_CHANGED, renderStatus);
+        eventSource.removeListener(eventTypes.CHATCOMPLETION_SOURCE_CHANGED, renderStatus);
+    } catch {
+        // 忽略
+    }
 
     if (registration) {
         registration.unregister();
