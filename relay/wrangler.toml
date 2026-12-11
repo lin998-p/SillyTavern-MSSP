@@ -1,0 +1,6 @@
+name = "mssp-relay"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+MSSP_BASE = "https://go.penguin.ooo/api/v1"
