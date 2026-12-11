@@ -380,6 +380,21 @@ function jsonErrorResponse(status, message) {
     return new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+// 翻译第一次真正生效时给一次提示，方便在打不开控制台的客户端上确认。
+let notified = false;
+
+function notifyTranslation() {
+    if (notified) {
+        return;
+    }
+    notified = true;
+    try {
+        globalThis.toastr?.info?.('MMSP 协议翻译已生效', 'MSSP');
+    } catch {
+        // 没有 toastr 时忽略
+    }
+}
+
 /** 把一条 OpenAI 请求转成 MMSP /stream 请求。 */
 async function handleChatRequest(url, init) {
     const base = getBaseUrl();
@@ -422,6 +437,7 @@ async function handleChatRequest(url, init) {
 
     if (!stream) {
         const completion = await collectMMSPCompletion(upstream.body, { id: requestId, model });
+        notifyTranslation();
         return new Response(JSON.stringify(completion), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
@@ -429,6 +445,7 @@ async function handleChatRequest(url, init) {
     }
 
     const translated = translateMMSPStream(upstream.body, { id: requestId, model, includeUsage });
+    notifyTranslation();
     return new Response(translated, {
         status: 200,
         headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
