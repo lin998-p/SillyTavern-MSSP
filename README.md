@@ -61,7 +61,13 @@ TauriTavern：
 
 扩展加载与接管状态：页面加载时会提示一次「MSSP 扩展已加载」，第一次成功翻译时会提示「MMSP 协议翻译已生效」。
 
-密钥的取用顺序：请求头 `Authorization` → 请求体里的密钥字段 → 自定义请求头 YAML 里的 `Authorization` → SillyTavern 后端的密钥接口（TauriTavern 只在请求里带 `secret_id`）。如果 TauriTavern 上出现 401，可在 Custom 的 **Additional Headers** 里补一行 `Authorization: Bearer <你的 Key>` 作为兜底。
+密钥的取用顺序：请求头 `Authorization` → 请求体里的密钥字段 → 「附加请求头」YAML 里的 `Authorization` 或 `x-mssp-key`。
+
+TauriTavern 把密钥存在 Rust 后端，并禁止前端读取（会提示 `Keys exposure not allowed`），所以它的对话请求里可能不带可读的密钥。此时在该连接的 **附加请求头** 里加一行即可：
+
+```yaml
+x-mssp-key: <你的 MSSP Key>
+```
 
 ## 协议对照
 
