@@ -380,6 +380,40 @@ function jsonErrorResponse(status, message) {
     return new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+// TauriTavern 把对话请求发给自己的内部路由，再由 Rust 构造上游请求；在这里同样可以接手。
+const INTERNAL_GENERATE_PATH = '/api/backends/chat-completions/generate';
+const INTERNAL_STATUS_PATH = '/api/backends/chat-completions/status';
+
+function isInternalGenerateUrl(url) {
+    return matchesInternalPath(url, INTERNAL_GENERATE_PATH);
+}
+
+function isInternalStatusUrl(url) {
+    return matchesInternalPath(url, INTERNAL_STATUS_PATH);
+}
+
+function matchesInternalPath(url, path) {
+    try {
+        const parsed = new URL(url, window.location.href);
+        return parsed.pathname.replace(/\/+$/, '') === path;
+    } catch {
+        return false;
+    }
+}
+
+/** 这个地址是否指向我们的 MMSP 服务端。 */
+function isMSSPBase(url) {
+    try {
+        const target = new URL(String(url || '').trim());
+        const base = new URL(getBaseUrl());
+        const targetPath = target.pathname.replace(/\/+$/, '');
+        const basePath = base.pathname.replace(/\/+$/, '');
+        return target.origin === base.origin && (targetPath === basePath || targetPath.startsWith(`${basePath}/`));
+    } catch {
+        return false;
+    }
+}
+
 // 翻译第一次真正生效时给一次提示，方便在打不开控制台的客户端上确认。
 let notified = false;
 
@@ -395,19 +429,31 @@ function notifyTranslation() {
     }
 }
 
-/** 把一条 OpenAI 请求转成 MMSP /stream 请求。 */
-async function handleChatRequest(url, init) {
-    const base = getBaseUrl();
-    const headers = init?.headers;
+/** 取请求里的密钥：优先原样使用 Authorization，其次读请求体里的密钥字段。 */
+function resolveAuthorization(headers, body) {
     const authorization = readHeader(headers, 'authorization');
-    let body = {};
-    try {
-        body = JSON.parse(typeof init?.body === 'string' ? init.body : await new Response(init?.body).text());
-    } catch {
-        return jsonErrorResponse(400, 'MSSP: 无法解析请求体');
+    if (authorization) {
+        return authorization;
     }
+    const candidates = [body?.custom_api_key, body?.api_key, body?.api_key_custom, body?.key];
+    const found = candidates.find((value) => typeof value === 'string' && value.trim());
+    return found ? `Bearer ${found.trim()}` : '';
+}
 
-    const model = body.model || 'unknown';
+async function readJsonBody(init) {
+    if (typeof init?.body === 'string') {
+        return JSON.parse(init.body);
+    }
+    if (init?.body == null) {
+        return {};
+    }
+    return JSON.parse(await new Response(init.body).text());
+}
+
+/** 把一条 OpenAI 形状的请求翻译成 MMSP 调用，再按 OpenAI 形状回包。 */
+async function respondWithMMSP(body, authorization, signal) {
+    const base = getBaseUrl();
+    const model = body.model || body.custom_model || 'unknown';
     const requestId = `chatcmpl-mssp-${Date.now().toString(36)}`;
     const stream = body.stream !== false;
     const includeUsage = Boolean(body.stream_options?.include_usage);
@@ -423,7 +469,7 @@ async function handleChatRequest(url, init) {
             ...(authorization ? { Authorization: authorization } : {}),
         },
         body: JSON.stringify(mmspBody),
-        signal: init?.signal,
+        signal,
     });
 
     if (!upstream.ok) {
@@ -452,6 +498,54 @@ async function handleChatRequest(url, init) {
     });
 }
 
+/** 浏览器版 SillyTavern：直接发往 MMSP 服务端的请求。 */
+async function handleChatRequest(url, init) {
+    let body = {};
+    try {
+        body = await readJsonBody(init);
+    } catch {
+        return jsonErrorResponse(400, 'MSSP: 无法解析请求体');
+    }
+    return respondWithMMSP(body, resolveAuthorization(init?.headers, body), init?.signal);
+}
+
+/** TauriTavern：内部路由把对话请求交给 Rust，这里按 custom_url 判断是否属于 MSSP。 */
+async function handleInternalGenerate(url, init) {
+    let body = {};
+    try {
+        body = await readJsonBody(init);
+    } catch {
+        return originalFetch(url, init);
+    }
+    if (!isMSSPBase(body?.custom_url)) {
+        return originalFetch(url, init);
+    }
+    console.debug(`${LOG_PREFIX} 接手 TauriTavern 内部请求，custom_url=${body.custom_url}`);
+    return respondWithMMSP(body, resolveAuthorization(init?.headers, body), init?.signal);
+}
+
+/** TauriTavern 的模型列表请求也走内部路由，MMSP 的 /models 恰好是 OpenAI 列表格式。 */
+async function handleInternalStatus(url, init) {
+    let body = {};
+    try {
+        body = await readJsonBody(init);
+    } catch {
+        return originalFetch(url, init);
+    }
+    if (!isMSSPBase(body?.custom_url)) {
+        return originalFetch(url, init);
+    }
+    const authorization = resolveAuthorization(init?.headers, body);
+    const response = await originalFetch(`${getBaseUrl()}/models`, {
+        headers: authorization ? { Authorization: authorization } : {},
+    });
+    const text = await response.text().catch(() => '');
+    return new Response(text || JSON.stringify({ data: [] }), {
+        status: response.status,
+        headers: { 'Content-Type': 'application/json' },
+    });
+}
+
 function installFetchShim() {
     if (originalFetch) {
         return;
@@ -466,8 +560,16 @@ function installFetchShim() {
         try {
             const rawUrl = typeof input === 'string' ? input : input?.url;
             const method = String(init?.method || (typeof input === 'object' ? input?.method : '') || 'GET').toUpperCase();
-            if (method === 'POST' && typeof rawUrl === 'string' && isMSSPChatUrl(rawUrl) && init) {
-                return handleChatRequest(rawUrl, init);
+            if (method === 'POST' && typeof rawUrl === 'string' && init) {
+                if (isInternalStatusUrl(rawUrl)) {
+                    return handleInternalStatus(rawUrl, init);
+                }
+                if (isInternalGenerateUrl(rawUrl)) {
+                    return handleInternalGenerate(rawUrl, init);
+                }
+                if (isMSSPChatUrl(rawUrl)) {
+                    return handleChatRequest(rawUrl, init);
+                }
             }
         } catch (error) {
             console.error(`${LOG_PREFIX} 拦截请求时出错，按原样放行：`, error);

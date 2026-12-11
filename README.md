@@ -30,8 +30,8 @@ Unauthorized: Please use MMSP with Base URL /api/v1.
 
 ## 环境要求
 
-- SillyTavern **1.20.0 或更新版本**才能看到具名来源 `MSSP`
-- 更低版本：在「来源」里选 **Custom (OpenAI-compatible)**，地址填 `https://go.penguin.ooo/api/v1`，翻译层照常工作
+- **浏览器版 SillyTavern**：1.20.0 或更新版本才能看到具名来源 `MSSP`；更低版本在「来源」里选 **Custom (OpenAI-compatible)**，地址填 `https://go.penguin.ooo/api/v1`，翻译层照常工作
+- **TauriTavern（桌面/安卓原生客户端）**：它的对话请求由 Rust 层发出（前端只调用内部的 `/api/backends/chat-completions/generate`），扩展会按 `custom_url` 判断并接手。用法：来源选 **Custom (OpenAI-compatible)**，地址填 `https://go.penguin.ooo/api/v1`，模型 ID 手动填写
 - 一个 MSSP API Key
 
 ## 安装
@@ -43,12 +43,23 @@ Unauthorized: Please use MMSP with Base URL /api/v1.
 
 ## 使用
 
+浏览器版：
+
 1. 打开「API 连接」→ 选择 **聊天补全（Chat Completion）**
 2. 在「来源」下拉框的 **Custom Providers** 分组中选择 **MSSP**
 3. 选择已保存的密钥，或输入新的 MSSP API Key
 4. 点击 **连接（Connect）**
 5. 选择模型；列表为空时展开 **Advanced** 手动填写模型 ID
 6. 发送一条消息验证
+
+TauriTavern：
+
+1. 「API 连接」→ **聊天补全** → 来源选 **Custom (OpenAI-compatible)**
+2. 地址填 `https://go.penguin.ooo/api/v1`，填入 MSSP API Key
+3. 模型 ID 手动填写（例如 `deepseek-flash`）
+4. 发送消息，看到「MMSP 协议翻译已生效」即表示接管成功
+
+扩展加载与接管状态：页面加载时会提示一次「MSSP 扩展已加载」，第一次成功翻译时会提示「MMSP 协议翻译已生效」。
 
 ## 协议对照
 
