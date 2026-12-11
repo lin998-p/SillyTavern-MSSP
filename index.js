@@ -1,9 +1,13 @@
 /**
  * MSSP Provider —— SillyTavern 扩展
  *
- * 在「聊天补全」的来源列表里新增一个名为 MSSP 的自定义提供方。
- * MSSP 走 OpenAI 兼容接口：{base}/chat/completions（流式返回 text/event-stream）、{base}/models。
- * 扩展只负责描述连接：预置接口地址、模型发现方式和鉴权方式，不会自动连接，也不会读取或保存用户的密钥。
+ * 两件事：
+ * 1. 在「聊天补全 → 来源」里注册一个名为 MSSP 的提供方，预置接口地址与鉴权方式。
+ * 2. 把 SillyTavern 发出的 OpenAI Chat Completions 请求翻译成 MMSP 协议
+ *    （POST {base}/stream，{model, messages, config}），再把 MMSP 事件流翻译回 OpenAI SSE 分块。
+ *
+ * 为什么需要第 2 步：go.penguin.ooo/api/v1 是 MMSP 服务端，不提供 /chat/completions。
+ * 直接把它当 OpenAI 兼容源用会得到 "Please use MMSP with Base URL /api/v1"。
  */
 /* global SillyTavern */
 
@@ -12,16 +16,17 @@
 /** @typedef {import('../../../custom-providers.js').AuthPolicy} AuthPolicy */
 /** @typedef {import('../../../custom-providers.js').Registration} Registration */
 
-// 提供方 ID：小写字母、数字和短横线，发布后不要修改，已保存的连接会引用它。
+// 提供方 ID：发布后不要修改，已保存的连接会引用它。
 const PROVIDER_ID = 'mssp';
-// 来源列表里显示的名称。
 const PROVIDER_LABEL = 'MSSP';
+// MMSP 服务端的接口根地址，ends with /api/v1；对话走 {base}/stream，模型列表走 {base}/models。
+const MMSP_BASE = 'https://go.penguin.ooo/api/v1';
+const SETTINGS_KEY = 'mssp';
+const LOG_PREFIX = '[MSSP]';
 
 /** @type {CustomProviderDefaults} */
 const CONNECTION = {
-    // MSSP 的接口根地址，不带 /chat/completions、不带密钥、不带查询串。
-    custom_url: 'https://go.penguin.ooo/api/v1',
-    // 其余为可选覆盖项，默认留空，用户可在 Advanced 中修改。
+    custom_url: MMSP_BASE,
     custom_model: '',
     custom_include_headers: '',
     custom_exclude_body: '',
@@ -30,42 +35,457 @@ const CONNECTION = {
 };
 
 /** @type {ModelSetup} */
-const MODELS = {
-    // 连接后从 {custom_url}/models 读取模型列表；拉取失败时可在 Advanced 里手动填模型 ID。
-    mode: 'discover',
-};
+const MODELS = { mode: 'discover' };
 
-// MSSP 使用 Bearer 密钥：Authorization: Bearer <key>
+// MMSP 服务端用 Bearer 密钥：Authorization: Bearer <key>
 /** @type {AuthPolicy} */
 const AUTH = { mode: 'bearer', required: true };
 
-// 提供方卡片上的说明与链接。
 const LINKS = {
-    documentationUrl: 'https://go.penguin.ooo',
+    documentationUrl: 'https://mmsp.penguin.ooo/docs/server/',
     supportUrl: 'https://go.penguin.ooo',
-    note: '在 go.penguin.ooo 控制台创建 API Key，然后选择或新增密钥并点击连接。',
+    note: 'MMSP 协议已内置翻译：填 go.penguin.ooo 的 API Key 即可，模型 ID 从 /models 读取。',
 };
-
-const LOG_PREFIX = `[Provider: ${PROVIDER_LABEL}]`;
 
 /** @type {Registration|null} */
 let registration = null;
+/** 被替换掉的原始 fetch；null 表示当前没有安装拦截。 */
+let originalFetch = null;
+
+// ===== 工具函数 =====
+
+function normalizeBase(url) {
+    return String(url || '').trim().replace(/\/+$/, '');
+}
+
+/** 当前使用的 MMSP 接口根地址，可在扩展设置里覆盖。 */
+function getBaseUrl() {
+    try {
+        const { extensionSettings } = SillyTavern.getContext();
+        return normalizeBase(extensionSettings?.[SETTINGS_KEY]?.baseUrl || MMSP_BASE);
+    } catch {
+        return MMSP_BASE;
+    }
+}
+
+/** 把 OpenAI 消息里的 content（字符串或分片数组）压成纯文本。 */
+function contentToText(content) {
+    if (typeof content === 'string') {
+        return content;
+    }
+    if (Array.isArray(content)) {
+        return content
+            .map((part) => {
+                if (typeof part === 'string') {
+                    return part;
+                }
+                if (part && typeof part.text === 'string') {
+                    return part.text;
+                }
+                return '';
+            })
+            .join('');
+    }
+    return '';
+}
+
+/**
+ * OpenAI Chat Completions 请求体 → MMSP /stream 请求体。
+ * 角色只有 user / assistant，系统提示进 config.system_prompt。
+ * @param {object} body
+ */
+export function buildMMSPRequest(body) {
+    const source = Array.isArray(body?.messages) ? body.messages : [];
+    const systemParts = [];
+    const messages = [];
+
+    for (const message of source) {
+        const text = contentToText(message?.content);
+        if (!text) {
+            continue;
+        }
+        if (message.role === 'system' || message.role === 'developer') {
+            systemParts.push(text);
+            continue;
+        }
+        messages.push({
+            role: message.role === 'assistant' ? 'assistant' : 'user',
+            content_items: [{ type: 'text.done', text }],
+        });
+    }
+
+    const config = {};
+    const maxTokens = body?.max_tokens ?? body?.max_completion_tokens;
+    if (typeof maxTokens === 'number' && maxTokens > 0) {
+        config.max_tokens = maxTokens;
+    }
+    if (typeof body?.temperature === 'number') {
+        config.temperature = body.temperature;
+    }
+    if (systemParts.length) {
+        config.system_prompt = systemParts.join('\n\n');
+    }
+
+    return { model: body?.model, messages, config };
+}
+
+/** MMSP usage_metadata → OpenAI usage。 */
+function toOpenAIUsage(meta) {
+    if (!meta || typeof meta !== 'object') {
+        return null;
+    }
+    const prompt = Number(meta.prompt_tokens) || 0;
+    const completion = (Number(meta.response_tokens) || 0) + (Number(meta.thoughts_tokens) || 0);
+    return {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: prompt + completion,
+    };
+}
+
+/** MMSP finish_reason → OpenAI finish_reason。 */
+function toOpenAIFinishReason(reason) {
+    switch (reason) {
+        case 'length':
+        case 'tool_calls':
+        case 'content_filter':
+            return reason;
+        default:
+            return 'stop';
+    }
+}
+
+/**
+ * 解析一行 SSE，返回其中的 data 负载；不是数据行时返回 null。
+ * @param {string} line
+ */
+function parseSSELine(line) {
+    if (!line || line.startsWith(':')) {
+        return null;
+    }
+    if (!line.startsWith('data:')) {
+        return null;
+    }
+    return line.slice(5).trim();
+}
+
+// ===== MMSP → OpenAI =====
+
+function makeChunk(id, model, created, delta, finishReason, usage) {
+    const choice = { index: 0, delta };
+    if (finishReason) {
+        choice.finish_reason = finishReason;
+    }
+    const chunk = { id, object: 'chat.completion.chunk', created, model, choices: [choice] };
+    if (usage) {
+        chunk.usage = usage;
+    }
+    return chunk;
+}
+
+/**
+ * 把 MMSP 事件流翻译成 OpenAI SSE 文本流。
+ * 只把 text.delta / thinking.delta 当作增量，text.done 仅在整条消息没有出过增量时兜底。
+ * @param {ReadableStream<Uint8Array>} readable MMSP 的响应体
+ * @param {{id: string, model: string, includeUsage: boolean}} options
+ * @returns {ReadableStream<Uint8Array>}
+ */
+export function translateMMSPStream(readable, options) {
+    const { id, model, includeUsage } = options;
+    const created = Math.floor(Date.now() / 1000);
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    return new ReadableStream({
+        async start(controller) {
+            const reader = readable.getReader();
+            let buffer = '';
+            let emittedText = false;
+            let finishReason = 'stop';
+            let usage = null;
+            const doneItems = [];
+
+            const push = (chunk) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+
+            const handleEvent = (event) => {
+                if (event?.event_type === 'stop') {
+                    finishReason = toOpenAIFinishReason(event.finish_reason);
+                    usage = toOpenAIUsage(event.usage_metadata) || usage;
+                    return false;
+                }
+                if (event?.event_type !== 'delta') {
+                    return true;
+                }
+                for (const item of event.content_items || []) {
+                    if (item?.type === 'text.delta') {
+                        if (item.text) {
+                            emittedText = true;
+                            push(makeChunk(id, model, created, { content: item.text }, null, null));
+                        }
+                    } else if (item?.type === 'thinking.delta') {
+                        if (item.thinking) {
+                            push(makeChunk(id, model, created, { reasoning_content: item.thinking }, null, null));
+                        }
+                    } else if (item?.type === 'text.done') {
+                        doneItems.push(item.text || '');
+                    }
+                }
+                return true;
+            };
+
+            try {
+                let finished = false;
+                while (!finished) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        break;
+                    }
+                    buffer += decoder.decode(value, { stream: true });
+                    let index = buffer.indexOf('\n');
+                    while (index >= 0) {
+                        const line = buffer.slice(0, index).replace(/\r$/, '');
+                        buffer = buffer.slice(index + 1);
+                        index = buffer.indexOf('\n');
+                        const payload = parseSSELine(line);
+                        if (payload === null) {
+                            continue;
+                        }
+                        if (payload === '[DONE]') {
+                            finished = true;
+                            break;
+                        }
+                        let event = null;
+                        try {
+                            event = JSON.parse(payload);
+                        } catch {
+                            console.warn(`${LOG_PREFIX} 无法解析的 MMSP 事件：`, payload);
+                            continue;
+                        }
+                        if (!handleEvent(event)) {
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+
+                // 整条消息没有任何增量时（例如只给出完整项），用拼接后的完整文本补一次。
+                if (!emittedText && doneItems.length) {
+                    push(makeChunk(id, model, created, { content: doneItems.join('') }, null, null));
+                }
+                push(makeChunk(id, model, created, {}, finishReason, includeUsage ? usage : null));
+                controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            } catch (error) {
+                console.error(`${LOG_PREFIX} 流式翻译失败：`, error);
+                const message = error instanceof Error ? error.message : String(error);
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: { message } })}\n\n`));
+                controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            } finally {
+                reader.releaseLock?.();
+                controller.close();
+            }
+        },
+    });
+}
+
+/** 非流式请求：读完整个 MMSP 流，拼成一条 chat.completion。 */
+export async function collectMMSPCompletion(readable, { id, model }) {
+    const reader = readable.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let text = '';
+    let finishReason = 'stop';
+    let usage = null;
+    let finished = false;
+
+    while (!finished) {
+        const { done, value } = await reader.read();
+        if (done) {
+            break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        let index = buffer.indexOf('\n');
+        while (index >= 0) {
+            const line = buffer.slice(0, index).replace(/\r$/, '');
+            buffer = buffer.slice(index + 1);
+            index = buffer.indexOf('\n');
+            const payload = parseSSELine(line);
+            if (payload === null) {
+                continue;
+            }
+            if (payload === '[DONE]') {
+                finished = true;
+                break;
+            }
+            let event = null;
+            try {
+                event = JSON.parse(payload);
+            } catch {
+                continue;
+            }
+            if (event?.event_type === 'stop') {
+                finishReason = toOpenAIFinishReason(event.finish_reason);
+                usage = toOpenAIUsage(event.usage_metadata) || usage;
+                finished = true;
+                break;
+            }
+            for (const item of event?.content_items || []) {
+                if (item?.type === 'text.delta' && item.text) {
+                    text += item.text;
+                } else if (item?.type === 'text.done' && item.text && !text) {
+                    text = item.text;
+                }
+            }
+        }
+    }
+
+    return {
+        id,
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: finishReason }],
+        usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    };
+}
+
+// ===== 请求拦截 =====
+
+function readHeader(headers, name) {
+    if (!headers) {
+        return '';
+    }
+    if (typeof headers.get === 'function') {
+        return headers.get(name) || '';
+    }
+    const key = Object.keys(headers).find((item) => item.toLowerCase() === name.toLowerCase());
+    return key ? String(headers[key]) : '';
+}
+
+/** 判断这个 URL 是不是发往我们 MMSP 服务端的对话请求。 */
+function isMSSPChatUrl(url) {
+    try {
+        const parsed = new URL(url, window.location.href);
+        const base = new URL(getBaseUrl());
+        if (parsed.origin !== base.origin) {
+            return false;
+        }
+        return parsed.pathname.replace(/\/+$/, '').endsWith('/chat/completions');
+    } catch {
+        return false;
+    }
+}
+
+function jsonErrorResponse(status, message) {
+    const body = JSON.stringify({ error: { message, type: 'mssp_error' } });
+    return new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+/** 把一条 OpenAI 请求转成 MMSP /stream 请求。 */
+async function handleChatRequest(url, init) {
+    const base = getBaseUrl();
+    const headers = init?.headers;
+    const authorization = readHeader(headers, 'authorization');
+    let body = {};
+    try {
+        body = JSON.parse(typeof init?.body === 'string' ? init.body : await new Response(init?.body).text());
+    } catch {
+        return jsonErrorResponse(400, 'MSSP: 无法解析请求体');
+    }
+
+    const model = body.model || 'unknown';
+    const requestId = `chatcmpl-mssp-${Date.now().toString(36)}`;
+    const stream = body.stream !== false;
+    const includeUsage = Boolean(body.stream_options?.include_usage);
+
+    const mmspBody = buildMMSPRequest(body);
+    console.debug(`${LOG_PREFIX} → MMSP ${base}/stream`, mmspBody);
+
+    const upstream = await originalFetch(`${base}/stream`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            ...(authorization ? { Authorization: authorization } : {}),
+        },
+        body: JSON.stringify(mmspBody),
+        signal: init?.signal,
+    });
+
+    if (!upstream.ok) {
+        const detail = await upstream.text().catch(() => '');
+        console.warn(`${LOG_PREFIX} MMSP 返回 ${upstream.status}：`, detail);
+        return new Response(detail || JSON.stringify({ error: { message: `MMSP ${upstream.status}` } }), {
+            status: upstream.status,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    }
+
+    if (!stream) {
+        const completion = await collectMMSPCompletion(upstream.body, { id: requestId, model });
+        return new Response(JSON.stringify(completion), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    }
+
+    const translated = translateMMSPStream(upstream.body, { id: requestId, model, includeUsage });
+    return new Response(translated, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
+    });
+}
+
+function installFetchShim() {
+    if (originalFetch) {
+        return;
+    }
+    if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+        console.warn(`${LOG_PREFIX} 当前环境没有 fetch，无法启用 MMSP 翻译。`);
+        return;
+    }
+
+    originalFetch = window.fetch.bind(window);
+    window.fetch = function msspFetch(input, init) {
+        try {
+            const rawUrl = typeof input === 'string' ? input : input?.url;
+            const method = String(init?.method || (typeof input === 'object' ? input?.method : '') || 'GET').toUpperCase();
+            if (method === 'POST' && typeof rawUrl === 'string' && isMSSPChatUrl(rawUrl) && init) {
+                return handleChatRequest(rawUrl, init);
+            }
+        } catch (error) {
+            console.error(`${LOG_PREFIX} 拦截请求时出错，按原样放行：`, error);
+        }
+        return originalFetch(input, init);
+    };
+    console.debug(`${LOG_PREFIX} 已启用 MMSP 协议翻译。`);
+}
+
+function uninstallFetchShim() {
+    if (!originalFetch) {
+        return;
+    }
+    window.fetch = originalFetch;
+    originalFetch = null;
+    console.debug(`${LOG_PREFIX} 已停用 MMSP 协议翻译。`);
+}
+
+// ===== 生命周期 =====
 
 /** activate 与 enable 都可能触发，重复注册必须无害。 */
 export function onActivate() {
+    installFetchShim();
+
     if (registration) {
         return;
     }
 
     const { customProviders } = SillyTavern.getContext();
-
     if (!customProviders || customProviders.apiVersion !== 1) {
-        console.warn(`${LOG_PREFIX} 当前 SillyTavern 不支持自定义提供方（API 版本 1），未添加 MSSP。请升级到 1.20.0 或更新版本。`);
+        console.warn(`${LOG_PREFIX} 当前 SillyTavern 不支持自定义提供方（API 版本 1），未添加 MSSP 来源；仍可用 Custom (OpenAI-compatible) 手动填 ${MMSP_BASE}，翻译照常生效。`);
         return;
     }
 
     try {
-        // SillyTavern 会自行识别调用来自哪个扩展，不需要在这里维护扩展名。
         registration = customProviders.register(PROVIDER_ID, {
             label: PROVIDER_LABEL,
             defaults: CONNECTION,
@@ -74,17 +494,16 @@ export function onActivate() {
             ...LINKS,
         });
     } catch (error) {
-        console.error(`${LOG_PREFIX} 注册失败：`, error);
-        return;
+        console.error(`${LOG_PREFIX} 注册提供方失败：`, error);
     }
 }
 
-/** disable、delete、clean 都会触发。用户已保存的连接会继续可用。 */
+/** disable、delete、clean 都会触发。 */
 export function onDisable() {
-    if (!registration) {
-        return;
-    }
+    uninstallFetchShim();
 
-    registration.unregister();
-    registration = null;
+    if (registration) {
+        registration.unregister();
+        registration = null;
+    }
 }

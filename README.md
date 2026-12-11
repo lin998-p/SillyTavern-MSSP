@@ -1,24 +1,38 @@
 # MSSP Provider for SillyTavern
 
-为 [SillyTavern](https://github.com/SillyTavern/SillyTavern) 增加一个名为 **MSSP** 的聊天补全来源。
+为 [SillyTavern](https://github.com/SillyTavern/SillyTavern) 增加一个名为 **MSSP** 的聊天补全来源，并在客户端完成 **OpenAI Chat Completions ⇄ MMSP** 的双向翻译。
 
-MSSP 使用 OpenAI 兼容接口并以 SSE 流式返回内容，本扩展把接口地址、模型发现方式和 Bearer 鉴权预置好，安装后在来源下拉列表里直接选 `MSSP` 就能用，不必手抄 endpoint 或调请求参数。
+## 为什么要翻译
+
+`https://go.penguin.ooo/api/v1` 是 **MMSP（Model Message Stream Protocol）** 服务端，不是 OpenAI 兼容网关：它没有 `/chat/completions`，只有：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET {base}/models` | 模型列表，恰好是 OpenAI 的列表格式 |
+| `POST {base}/stream` | 请求 `{model, messages, config}`，返回 SSE：每行 `data: <UniEvent>`，最后 `data: [DONE]` |
+
+所以把地址直接填进 Custom (OpenAI-compatible) 会被服务端拒绝：
+
+```
+Unauthorized: Please use MMSP with Base URL /api/v1.
+```
+
+本扩展在浏览器里拦截 SillyTavern 发往 `{base}/chat/completions` 的请求，转成 MMSP `/stream`，再把 MMSP 事件流翻译回 OpenAI SSE 分块。翻译发生在客户端，不需要服务端插件，Android 端（TauriTavern 等 WebView 客户端）同样可用。
 
 ## 功能
 
-- 在「聊天补全 → 来源」的 **Custom Providers** 分组中新增 `MSSP`
-- 预置接口根地址：`https://go.penguin.ooo/api/v1`
-- 连接后自动从 `/models` 读取模型列表；拉不到时可在 Advanced 里手动输入模型 ID
-- Bearer 鉴权（`Authorization: Bearer <key>`），密钥由 SillyTavern 自己保存，扩展不读取、不保存密钥
-- 流式对话使用 SSE（`text/event-stream`），由 SillyTavern 原生处理
-- 卸载扩展后，已保存的连接仍可继续使用
+- 在「聊天补全 → 来源」的 **Custom Providers** 分组中新增 `MSSP`，预置地址 `https://go.penguin.ooo/api/v1`
+- 请求翻译：`messages` 拆分出系统提示（进 `config.system_prompt`），`max_tokens` / `temperature` 映射到 MMSP `config`
+- 流式回译：`text.delta` → `content`，`thinking.delta` → `reasoning_content`，`stop` 事件带 `finish_reason` 与 `usage`，结束时补 `data: [DONE]`
+- 非流式请求自动聚合成一条 `chat.completion`
+- 模型列表直接命中服务端 `GET /models`
+- 密钥由 SillyTavern 管理，扩展不读取、不保存
 
 ## 环境要求
 
-- SillyTavern **1.20.0 或更新版本**（自定义提供方 API 版本 1）
+- SillyTavern **1.20.0 或更新版本**才能看到具名来源 `MSSP`
+- 更低版本：在「来源」里选 **Custom (OpenAI-compatible)**，地址填 `https://go.penguin.ooo/api/v1`，翻译层照常工作
 - 一个 MSSP API Key
-
-更低版本的 SillyTavern 没有 `customProviders` 接口，扩展会静默跳过注册，只在控制台输出一条提示。
 
 ## 安装
 
@@ -31,42 +45,53 @@ MSSP 使用 OpenAI 兼容接口并以 SSE 流式返回内容，本扩展把接�
 
 1. 打开「API 连接」→ 选择 **聊天补全（Chat Completion）**
 2. 在「来源」下拉框的 **Custom Providers** 分组中选择 **MSSP**
-3. 在卡片里选择已保存的密钥，或输入新的 MSSP API Key
+3. 选择已保存的密钥，或输入新的 MSSP API Key
 4. 点击 **连接（Connect）**
-5. 在模型下拉框里选择模型；如果列表为空，展开 **Advanced** 手动填写模型 ID
+5. 选择模型；列表为空时展开 **Advanced** 手动填写模型 ID
 6. 发送一条消息验证
 
-## 协议说明
+## 协议对照
 
-| 项目 | 说明 |
+| OpenAI Chat Completions | MMSP |
 | --- | --- |
-| 接口根地址 | `https://go.penguin.ooo/api/v1` |
-| 对话接口 | `POST {base}/chat/completions` |
-| 模型列表 | `GET {base}/models` |
-| 鉴权 | `Authorization: Bearer <api_key>` |
-| 流式 | `Accept: text/event-stream`，逐行 `data: {...}`，以 `data: [DONE]` 结束 |
+| `POST {base}/chat/completions` | `POST {base}/stream` |
+| `Authorization: Bearer <key>` | 同左 |
+| `messages[]`（system/user/assistant） | `messages[]` 仅 `user`/`assistant`，各条为 `{role, content_items:[{type:'text.done', text}]}` |
+| `messages[role=system].content` | `config.system_prompt` |
+| `max_tokens` / `max_completion_tokens` | `config.max_tokens` |
+| `temperature` | `config.temperature` |
+| `stream: true` | SSE `data: <UniEvent>` … `data: [DONE]` |
+| `choices[0].delta.content` | `content_items[].type == 'text.delta'` 的 `text` |
+| `choices[0].finish_reason` / `usage` | `stop` 事件里的 `finish_reason` / `usage_metadata` |
+
+## 已知限制
+
+- 不转译工具调用（`tools` / `function calling`），相关参数会被忽略
+- `top_p`、`frequency_penalty`、`presence_penalty` 等 MMSP 无对应项的采样参数不会发送
+- 多模态消息只取其中的文字部分，图片不会上传
+- 依赖浏览器的 `fetch` / `ReadableStream`，现代浏览器与 WebView 均支持
 
 ## 常见问题
 
-**模型列表拉取不出来**
+**仍然报 `Unauthorized: Please use MMSP with Base URL /api/v1`**
 
-`/models` 可能被网关关闭或需要额外权限。展开 **Advanced**，直接在模型 ID 输入框里填写可用模型名即可，不影响对话。
+说明翻译层没有接管请求。依次确认：扩展已启用；SillyTavern 不低于 1.20.0（或改用 Custom 手动配置）；地址以 `https://go.penguin.ooo/api/v1` 开头，没有多加 `/chat/completions`；刷新页面后再试。
+
+**`404 No route for POST /chat/completions`**
+
+同上，请求没被翻译。检查是不是把地址填在了别的提供方里，或者扩展被其他扩展覆盖了 `window.fetch`。
 
 **提示 401 / 403**
 
-密钥无效、过期或没有该模型的权限。在 MSSP 控制台重新生成密钥后再试。
+密钥无效、过期或没有该模型权限，在 MSSP 控制台重新生成。
 
-**无法连接 / TLS 握手失败**
+**模型列表拉取不出来**
 
-先确认浏览器能正常打开 `https://go.penguin.ooo`，再检查本地网络、代理和证书。
-
-**来源列表里没有 MSSP**
-
-确认 SillyTavern 版本不低于 1.20.0，并在扩展面板里确认本扩展开关已打开。
+展开 **Advanced** 手动填写模型 ID。
 
 ## 卸载
 
-在扩展面板里关闭或删除扩展即可。扩展只注册来源，不会修改 SillyTavern 的其它设置。
+在扩展面板里关闭或删除扩展即可。关闭后翻译层会立即还原原始的 `fetch`。
 
 ## 许可证
 
