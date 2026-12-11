@@ -595,11 +595,14 @@ async function respondWithMMSP(body, authorization, signal, viaTavern = false) {
     notifyStart(model);
 
     const mmspBody = buildMMSPRequest(body);
-    // TauriTavern 的 WebView 直连外部接口会被 CORS 拦掉（Failed to fetch），改走它内置的代理。
-    const target = viaTavern
-        ? `/proxy/${encodeURIComponent(`${base}/stream`)}`
-        : `${base}/stream`;
-    console.debug(`${LOG_PREFIX} → MMSP ${target}`, mmspBody);
+    // 直连外部接口会被 WebView 的 CORS 拦掉；TauriTavern 提供了 /proxy/<url> 中转，
+    // 但不同版本对「整条 URL 塞进路径」的匹配方式不一致，按顺序试到能用为止。
+    const endpoint = `${base}/stream`;
+    const targets = viaTavern
+        ? [`/proxy/${endpoint}`, `/proxy/${encodeURIComponent(endpoint)}`, endpoint]
+        : [endpoint];
+    const target = targets[0];
+    console.debug(`${LOG_PREFIX} → MMSP ${endpoint}`, mmspBody);
 
     // 某些 WebView 会静默挂起跨域请求，这里加超时与异常兜底，避免界面一直没反应。
     const controller = new AbortController();
@@ -608,22 +611,48 @@ async function respondWithMMSP(body, authorization, signal, viaTavern = false) {
         signal.addEventListener?.('abort', () => controller.abort(), { once: true });
     }
 
-    let upstream;
-    try {
-        upstream = await originalFetch(target, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Accept: 'text/event-stream',
-                ...(authorization ? { Authorization: authorization } : {}),
-            },
-            body: JSON.stringify(mmspBody),
-            signal: controller.signal,
-        });
-    } catch (error) {
-        clearTimeout(timer);
-        const message = `MMSP 请求失败（${target}）：${error?.message || error}`;
-        console.error(`${LOG_PREFIX} ${message}`, error);
+    const buildInit = () => ({
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            ...(authorization ? { Authorization: authorization } : {}),
+        },
+        body: JSON.stringify(mmspBody),
+        signal: controller.signal,
+    });
+
+    let upstream = null;
+    let failure = '';
+    for (const candidate of targets) {
+        try {
+            const response = await originalFetch(candidate, buildInit());
+            const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+            if (contentType.includes('text/html')) {
+                // 拿到 TT 自己的页面说明这条写法没被代理路由接住，换下一种。
+                await response.text().catch(() => '');
+                failure = `${candidate} 返回了 HTML 页面`;
+                continue;
+            }
+            upstream = response;
+            break;
+        } catch (error) {
+            failure = `${candidate}: ${error?.message || error}`;
+        }
+    }
+    clearTimeout(timer);
+
+    if (!upstream) {
+        const hostKeys = (() => {
+            try {
+                const host = globalThis.__TAURITAVERN__ || globalThis.__TAURITAVERN_HOST__;
+                return host ? Object.keys(host).join(',') : '无';
+            } catch {
+                return '未知';
+            }
+        })();
+        const message = `MMSP 请求失败（${endpoint}）：${failure || '没有可用的传输方式'}；宿主接口：${hostKeys}`;
+        console.error(`${LOG_PREFIX} ${message}`);
         try {
             globalThis.toastr?.error?.(message, 'MSSP', { timeOut: 20000 });
         } catch {
@@ -631,7 +660,6 @@ async function respondWithMMSP(body, authorization, signal, viaTavern = false) {
         }
         return jsonErrorResponse(502, message);
     }
-    clearTimeout(timer);
 
     if (!upstream.ok) {
         const detail = await upstream.text().catch(() => '');
