@@ -171,6 +171,29 @@ function parseSSELine(line) {
 
 // ===== MMSP → OpenAI =====
 
+/** 从形状不确定的事件里尽量找出文本，作为协议差异时的兜底。 */
+function looseText(event) {
+    if (!event || typeof event !== 'object') {
+        return '';
+    }
+    const candidates = [
+        event.text,
+        event.content,
+        event.delta,
+        event?.delta?.text,
+        event?.message?.content,
+        event?.choices?.[0]?.delta?.content,
+        event?.choices?.[0]?.message?.content,
+        Array.isArray(event?.content) ? event.content[0]?.text : undefined,
+    ];
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate) {
+            return candidate;
+        }
+    }
+    return '';
+}
+
 function makeChunk(id, model, created, delta, finishReason, usage) {
     const choice = { index: 0, delta };
     if (finishReason) {
@@ -203,31 +226,42 @@ export function translateMMSPStream(readable, options) {
             let emittedText = false;
             let finishReason = 'stop';
             let usage = null;
+            let rawSample = '';
             const doneItems = [];
 
             const push = (chunk) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
 
             const handleEvent = (event) => {
-                if (event?.event_type === 'stop') {
-                    finishReason = toOpenAIFinishReason(event.finish_reason);
-                    usage = toOpenAIUsage(event.usage_metadata) || usage;
+                const kind = event?.event_type || event?.type;
+                if (kind === 'stop' || kind === 'done' || kind === 'finish' || kind === 'error') {
+                    finishReason = toOpenAIFinishReason(event.finish_reason || event.stop_reason);
+                    usage = toOpenAIUsage(event.usage_metadata || event.usage) || usage;
                     return false;
                 }
-                if (event?.event_type !== 'delta') {
-                    return true;
-                }
-                for (const item of event.content_items || []) {
+                let matched = false;
+                for (const item of event?.content_items || []) {
                     if (item?.type === 'text.delta') {
+                        matched = true;
                         if (item.text) {
                             emittedText = true;
                             push(makeChunk(id, model, created, { content: item.text }, null, null));
                         }
-                    } else if (item?.type === 'thinking.delta') {
-                        if (item.thinking) {
-                            push(makeChunk(id, model, created, { reasoning_content: item.thinking }, null, null));
+                    } else if (item?.type === 'thinking.delta' || item?.type === 'reasoning.delta') {
+                        matched = true;
+                        if (item.thinking || item.text) {
+                            push(makeChunk(id, model, created, { reasoning_content: item.thinking || item.text }, null, null));
                         }
                     } else if (item?.type === 'text.done') {
+                        matched = true;
                         doneItems.push(item.text || '');
+                    }
+                }
+                // 兜底：服务端事件形状与预期不一致时，尽量从常见字段里取出文本。
+                if (!matched) {
+                    const guess = looseText(event);
+                    if (guess) {
+                        emittedText = true;
+                        push(makeChunk(id, model, created, { content: guess }, null, null));
                     }
                 }
                 return true;
@@ -240,7 +274,11 @@ export function translateMMSPStream(readable, options) {
                     if (done) {
                         break;
                     }
-                    buffer += decoder.decode(value, { stream: true });
+                    const decoded = decoder.decode(value, { stream: true });
+                    if (rawSample.length < 1500) {
+                        rawSample += decoded;
+                    }
+                    buffer += decoded;
                     let index = buffer.indexOf('\n');
                     while (index >= 0) {
                         const line = buffer.slice(0, index).replace(/\r$/, '');
@@ -271,6 +309,18 @@ export function translateMMSPStream(readable, options) {
                 // 整条消息没有任何增量时（例如只给出完整项），用拼接后的完整文本补一次。
                 if (!emittedText && doneItems.length) {
                     push(makeChunk(id, model, created, { content: doneItems.join('') }, null, null));
+                }
+                // 一个字的文本都没解析出来：把服务端原始片段抛到界面上，便于定位协议差异。
+                if (!emittedText && !doneItems.length) {
+                    try {
+                        globalThis.toastr?.error?.(
+                            `MMSP 未返回可识别的文本，原始响应片段：${rawSample.slice(0, 700) || '（空响应）'}`,
+                            'MSSP',
+                            { timeOut: 60000 },
+                        );
+                    } catch {
+                        // 忽略
+                    }
                 }
                 push(makeChunk(id, model, created, {}, finishReason, includeUsage ? usage : null));
                 controller.enqueue(encoder.encode('data: [DONE]\n\n'));
@@ -546,6 +596,42 @@ async function respondWithMMSP(body, authorization, signal, viaTavern = false) {
         return new Response(detail || JSON.stringify({ error: { message: `MMSP ${upstream.status}` } }), {
             status: upstream.status,
             headers: { 'Content-Type': 'application/json' },
+        });
+    }
+
+    // 少数网关会忽略流式请求直接回一份 JSON，这里按整条消息处理。
+    const contentType = upstream.headers?.get?.('content-type') || '';
+    if (contentType.includes('application/json')) {
+        const raw = await upstream.text().catch(() => '');
+        let parsed = null;
+        try {
+            parsed = JSON.parse(raw);
+        } catch {
+            parsed = null;
+        }
+        const text = looseText(parsed);
+        console.debug(`${LOG_PREFIX} MMSP 非流式响应：`, raw.slice(0, 500));
+        notifyTranslation();
+        if (!stream) {
+            return new Response(JSON.stringify({
+                id: requestId,
+                object: 'chat.completion',
+                created: Math.floor(Date.now() / 1000),
+                model,
+                choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+                usage: toOpenAIUsage(parsed?.usage_metadata) || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        const created = Math.floor(Date.now() / 1000);
+        const body = [
+            `data: ${JSON.stringify(makeChunk(requestId, model, created, { content: text }, null, null))}`,
+            `data: ${JSON.stringify(makeChunk(requestId, model, created, {}, 'stop', null))}`,
+            'data: [DONE]',
+            '',
+        ].join('\n\n');
+        return new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
         });
     }
 
