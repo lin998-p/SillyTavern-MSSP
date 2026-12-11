@@ -527,7 +527,12 @@ async function respondWithMMSP(body, authorization, signal) {
 
     if (!upstream.ok) {
         const detail = await upstream.text().catch(() => '');
-        console.warn(`${LOG_PREFIX} MMSP 返回 ${upstream.status}：`, detail);
+        console.error(`${LOG_PREFIX} MMSP 返回 ${upstream.status}：`, detail);
+        try {
+            globalThis.toastr?.error?.(`MMSP ${upstream.status}：${(detail || '无响应体').slice(0, 300)}`, 'MSSP', { timeOut: 15000 });
+        } catch {
+            // 忽略
+        }
         return new Response(detail || JSON.stringify({ error: { message: `MMSP ${upstream.status}` } }), {
             status: upstream.status,
             headers: { 'Content-Type': 'application/json' },
