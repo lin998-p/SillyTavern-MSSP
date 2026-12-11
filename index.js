@@ -443,37 +443,11 @@ function headerFromYaml(yaml, name) {
     return '';
 }
 
-/** 向 SillyTavern 后端要回 secret_id 对应的密钥值。 */
-async function fetchSecret(secretId) {
-    if (!secretId) {
-        return '';
-    }
-    try {
-        const ctx = SillyTavern.getContext();
-        const headers = { 'Content-Type': 'application/json', ...(ctx.getRequestHeaders?.() || {}) };
-        const response = await originalFetch('/api/secrets/view', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ id: secretId }),
-        });
-        if (!response.ok) {
-            return '';
-        }
-        const text = await response.text();
-        try {
-            const parsed = JSON.parse(text);
-            return typeof parsed === 'string' ? parsed : String(parsed?.value || '');
-        } catch {
-            return text.trim();
-        }
-    } catch {
-        return '';
-    }
-}
-
 /**
- * 取请求里的密钥。TauriTavern 的 Key 存在后端（请求里只有 secret_id），
- * 所以这里依次尝试：请求头 → 请求体字段 → 自定义请求头 YAML → 后端 secrets 接口。
+ * 取请求里的密钥。TauriTavern 把 Key 存在后端且禁止读取（Keys exposure not allowed），
+ * 所以除了请求头与请求体字段，额外支持在「附加请求头」里显式写一行给本扩展用：
+ *   x-mssp-key: <你的 Key>
+ * 或 Authorization: Bearer <你的 Key>
  */
 async function resolveAuthorization(headers, body) {
     const authorization = readHeader(headers, 'authorization');
@@ -485,12 +459,13 @@ async function resolveAuthorization(headers, body) {
     if (found) {
         return `Bearer ${found.trim()}`;
     }
-    const fromYaml = headerFromYaml(body?.custom_include_headers, 'authorization');
-    if (fromYaml) {
-        return fromYaml;
+    const yaml = body?.custom_include_headers;
+    const configured = headerFromYaml(yaml, 'authorization');
+    if (configured) {
+        return configured.startsWith('Bearer ') ? configured : `Bearer ${configured}`;
     }
-    const secret = await fetchSecret(body?.secret_id);
-    return secret ? `Bearer ${secret}` : '';
+    const dedicated = headerFromYaml(yaml, 'x-mssp-key');
+    return dedicated ? `Bearer ${dedicated}` : '';
 }
 
 async function readJsonBody(init) {
