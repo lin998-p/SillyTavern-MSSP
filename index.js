@@ -464,7 +464,7 @@ async function resolveAuthorization(headers, body) {
     if (configured) {
         return configured.startsWith('Bearer ') ? configured : `Bearer ${configured}`;
     }
-    const dedicated = headerFromYaml(yaml, 'x-mssp-key');
+    const dedicated = headerFromYaml(yaml, 'x-mssp-key') || headerFromYaml(body?.custom_include_body, 'x-mssp-key');
     return dedicated ? `Bearer ${dedicated}` : '';
 }
 
