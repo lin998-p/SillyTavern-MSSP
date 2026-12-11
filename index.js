@@ -51,6 +51,7 @@ const LINKS = {
 let registration = null;
 /** 被替换掉的原始 fetch；null 表示当前没有安装拦截。 */
 let originalFetch = null;
+let shimFetch = null;
 
 // ===== 工具函数 =====
 
@@ -624,9 +625,11 @@ async function respondWithMMSP(body, authorization, signal, viaTavern = false) {
 
     let upstream = null;
     let failure = '';
+    const transport = getTransportFetch();
+    console.debug(`${LOG_PREFIX} 传输层：${transport === originalFetch ? '扩展内层 fetch' : '宿主外层 fetch'}`);
     for (const candidate of targets) {
         try {
-            const response = await originalFetch(candidate, buildInit());
+            const response = await transport(candidate, buildInit());
             const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
             if (contentType.includes('text/html')) {
                 // 拿到 TT 自己的页面说明这条写法没被代理路由接住，换下一种。
@@ -728,6 +731,21 @@ async function respondWithMMSP(body, authorization, signal, viaTavern = false) {
     });
 }
 
+/**
+ * 取真正用于对外发请求的 fetch。
+ * 宿主如果在扩展之后又包了一层 fetch，就必须用外层那个，否则 /proxy/ 之类的宿主路由根本走不到。
+ */
+function getTransportFetch() {
+    try {
+        if (shimFetch && typeof window !== 'undefined' && window.fetch && window.fetch !== shimFetch) {
+            return window.fetch.bind(window);
+        }
+    } catch {
+        // 忽略
+    }
+    return originalFetch;
+}
+
 /** 浏览器版 SillyTavern：直接发往 MMSP 服务端的请求。 */
 async function handleChatRequest(url, init) {
     let body = {};
@@ -774,7 +792,7 @@ function installFetchShim() {
     }
 
     originalFetch = window.fetch.bind(window);
-    window.fetch = function msspFetch(input, init) {
+    shimFetch = function msspFetch(input, init) {
         try {
             const rawUrl = typeof input === 'string' ? input : input?.url;
             const method = String(init?.method || (typeof input === 'object' ? input?.method : '') || 'GET').toUpperCase();
@@ -791,6 +809,7 @@ function installFetchShim() {
         }
         return originalFetch(input, init);
     };
+    window.fetch = shimFetch;
     console.debug(`${LOG_PREFIX} 已启用 MMSP 协议翻译。`);
 }
 
