@@ -416,6 +416,20 @@ function isMSSPBase(url) {
 
 // 翻译第一次真正生效时给一次提示，方便在打不开控制台的客户端上确认。
 let notified = false;
+let startNotified = false;
+
+/** 第一次真正发出 MMSP 请求时提示一次，用于确认接管生效。 */
+function notifyStart(model) {
+    if (startNotified) {
+        return;
+    }
+    startNotified = true;
+    try {
+        globalThis.toastr?.info?.(`正在通过 MMSP 调用模型 ${model || '（未指定）'}`, 'MSSP', { timeOut: 5000 });
+    } catch {
+        // 忽略
+    }
+}
 
 function notifyTranslation() {
     if (notified) {
@@ -485,20 +499,42 @@ async function respondWithMMSP(body, authorization, signal) {
     const requestId = `chatcmpl-mssp-${Date.now().toString(36)}`;
     const stream = body.stream !== false;
     const includeUsage = Boolean(body.stream_options?.include_usage);
+    notifyStart(model);
 
     const mmspBody = buildMMSPRequest(body);
     console.debug(`${LOG_PREFIX} → MMSP ${base}/stream`, mmspBody);
 
-    const upstream = await originalFetch(`${base}/stream`, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            Accept: 'text/event-stream',
-            ...(authorization ? { Authorization: authorization } : {}),
-        },
-        body: JSON.stringify(mmspBody),
-        signal,
-    });
+    // 某些 WebView 会静默挂起跨域请求，这里加超时与异常兜底，避免界面一直没反应。
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90000);
+    if (signal) {
+        signal.addEventListener?.('abort', () => controller.abort(), { once: true });
+    }
+
+    let upstream;
+    try {
+        upstream = await originalFetch(`${base}/stream`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'text/event-stream',
+                ...(authorization ? { Authorization: authorization } : {}),
+            },
+            body: JSON.stringify(mmspBody),
+            signal: controller.signal,
+        });
+    } catch (error) {
+        clearTimeout(timer);
+        const message = `MMSP 请求失败（${base}/stream）：${error?.message || error}`;
+        console.error(`${LOG_PREFIX} ${message}`, error);
+        try {
+            globalThis.toastr?.error?.(message, 'MSSP', { timeOut: 20000 });
+        } catch {
+            // 忽略
+        }
+        return jsonErrorResponse(502, message);
+    }
+    clearTimeout(timer);
 
     if (!upstream.ok) {
         const detail = await upstream.text().catch(() => '');
