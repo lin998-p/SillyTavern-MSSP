@@ -553,8 +553,18 @@ async function handleInternalGenerate(url, init) {
     if (!isMSSPBase(body?.custom_url)) {
         return originalFetch(url, init);
     }
+    const authorization = await resolveAuthorization(init?.headers, body);
+    if (!authorization) {
+        const hint = 'MSSP: 未取到 API Key，请在「附加请求头」里加一行 x-mssp-key: <你的 Key>';
+        try {
+            globalThis.toastr?.error?.(hint, 'MSSP', { timeOut: 15000 });
+        } catch {
+            // 忽略
+        }
+        return jsonErrorResponse(401, hint);
+    }
     console.debug(`${LOG_PREFIX} 接手 TauriTavern 内部请求，custom_url=${body.custom_url}`);
-    return respondWithMMSP(body, await resolveAuthorization(init?.headers, body), init?.signal);
+    return respondWithMMSP(body, authorization, init?.signal);
 }
 
 /** TauriTavern 的模型列表请求也走内部路由，MMSP 的 /models 恰好是 OpenAI 列表格式。 */
@@ -569,14 +579,25 @@ async function handleInternalStatus(url, init) {
         return originalFetch(url, init);
     }
     const authorization = await resolveAuthorization(init?.headers, body);
-    const response = await originalFetch(`${getBaseUrl()}/models`, {
-        headers: authorization ? { Authorization: authorization } : {},
-    });
-    const text = await response.text().catch(() => '');
-    return new Response(text || JSON.stringify({ data: [] }), {
-        status: response.status,
-        headers: { 'Content-Type': 'application/json' },
-    });
+    // 拿不到密钥或上游异常时交还原生链路，避免把原本能用的模型列表也弄坏。
+    if (!authorization) {
+        return originalFetch(url, init);
+    }
+    try {
+        const response = await originalFetch(`${getBaseUrl()}/models`, {
+            headers: { Authorization: authorization },
+        });
+        if (!response.ok) {
+            return originalFetch(url, init);
+        }
+        const text = await response.text();
+        return new Response(text, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    } catch {
+        return originalFetch(url, init);
+    }
 }
 
 function installFetchShim() {
