@@ -382,14 +382,9 @@ function jsonErrorResponse(status, message) {
 
 // TauriTavern 把对话请求发给自己的内部路由，再由 Rust 构造上游请求；在这里同样可以接手。
 const INTERNAL_GENERATE_PATH = '/api/backends/chat-completions/generate';
-const INTERNAL_STATUS_PATH = '/api/backends/chat-completions/status';
 
 function isInternalGenerateUrl(url) {
     return matchesInternalPath(url, INTERNAL_GENERATE_PATH);
-}
-
-function isInternalStatusUrl(url) {
-    return matchesInternalPath(url, INTERNAL_STATUS_PATH);
 }
 
 function matchesInternalPath(url, path) {
@@ -607,40 +602,6 @@ async function handleInternalGenerate(url, init) {
     return respondWithMMSP(body, authorization, init?.signal, true);
 }
 
-/** TauriTavern 的模型列表请求也走内部路由，MMSP 的 /models 恰好是 OpenAI 列表格式。 */
-async function handleInternalStatus(url, init) {
-    let body = {};
-    try {
-        body = await readJsonBody(init);
-    } catch {
-        return originalFetch(url, init);
-    }
-    if (!isMSSPBase(body?.custom_url)) {
-        return originalFetch(url, init);
-    }
-    const authorization = await resolveAuthorization(init?.headers, body);
-    // 拿不到密钥或上游异常时交还原生链路，避免把原本能用的模型列表也弄坏。
-    if (!authorization) {
-        return originalFetch(url, init);
-    }
-    try {
-        const modelsUrl = `${getBaseUrl()}/models`;
-        const response = await originalFetch(`/proxy/${encodeURIComponent(modelsUrl)}`, {
-            headers: { Authorization: authorization },
-        });
-        if (!response.ok) {
-            return originalFetch(url, init);
-        }
-        const text = await response.text();
-        return new Response(text, {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-        });
-    } catch {
-        return originalFetch(url, init);
-    }
-}
-
 function installFetchShim() {
     if (originalFetch) {
         return;
@@ -656,9 +617,6 @@ function installFetchShim() {
             const rawUrl = typeof input === 'string' ? input : input?.url;
             const method = String(init?.method || (typeof input === 'object' ? input?.method : '') || 'GET').toUpperCase();
             if (method === 'POST' && typeof rawUrl === 'string' && init) {
-                if (isInternalStatusUrl(rawUrl)) {
-                    return handleInternalStatus(rawUrl, init);
-                }
                 if (isInternalGenerateUrl(rawUrl)) {
                     return handleInternalGenerate(rawUrl, init);
                 }
