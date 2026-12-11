@@ -429,15 +429,68 @@ function notifyTranslation() {
     }
 }
 
-/** 取请求里的密钥：优先原样使用 Authorization，其次读请求体里的密钥字段。 */
-function resolveAuthorization(headers, body) {
+/** 从自定义请求头 YAML 里取某个头的值。 */
+function headerFromYaml(yaml, name) {
+    if (!yaml) {
+        return '';
+    }
+    for (const line of String(yaml).split(/\r?\n/)) {
+        const match = line.match(/^\s*([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$/);
+        if (match && match[1].toLowerCase() === name) {
+            return match[2].replace(/^["']|["']$/g, '');
+        }
+    }
+    return '';
+}
+
+/** 向 SillyTavern 后端要回 secret_id 对应的密钥值。 */
+async function fetchSecret(secretId) {
+    if (!secretId) {
+        return '';
+    }
+    try {
+        const ctx = SillyTavern.getContext();
+        const headers = { 'Content-Type': 'application/json', ...(ctx.getRequestHeaders?.() || {}) };
+        const response = await originalFetch('/api/secrets/view', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ id: secretId }),
+        });
+        if (!response.ok) {
+            return '';
+        }
+        const text = await response.text();
+        try {
+            const parsed = JSON.parse(text);
+            return typeof parsed === 'string' ? parsed : String(parsed?.value || '');
+        } catch {
+            return text.trim();
+        }
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * 取请求里的密钥。TauriTavern 的 Key 存在后端（请求里只有 secret_id），
+ * 所以这里依次尝试：请求头 → 请求体字段 → 自定义请求头 YAML → 后端 secrets 接口。
+ */
+async function resolveAuthorization(headers, body) {
     const authorization = readHeader(headers, 'authorization');
     if (authorization) {
         return authorization;
     }
     const candidates = [body?.custom_api_key, body?.api_key, body?.api_key_custom, body?.key];
     const found = candidates.find((value) => typeof value === 'string' && value.trim());
-    return found ? `Bearer ${found.trim()}` : '';
+    if (found) {
+        return `Bearer ${found.trim()}`;
+    }
+    const fromYaml = headerFromYaml(body?.custom_include_headers, 'authorization');
+    if (fromYaml) {
+        return fromYaml;
+    }
+    const secret = await fetchSecret(body?.secret_id);
+    return secret ? `Bearer ${secret}` : '';
 }
 
 async function readJsonBody(init) {
@@ -506,7 +559,7 @@ async function handleChatRequest(url, init) {
     } catch {
         return jsonErrorResponse(400, 'MSSP: 无法解析请求体');
     }
-    return respondWithMMSP(body, resolveAuthorization(init?.headers, body), init?.signal);
+    return respondWithMMSP(body, await resolveAuthorization(init?.headers, body), init?.signal);
 }
 
 /** TauriTavern：内部路由把对话请求交给 Rust，这里按 custom_url 判断是否属于 MSSP。 */
@@ -521,7 +574,7 @@ async function handleInternalGenerate(url, init) {
         return originalFetch(url, init);
     }
     console.debug(`${LOG_PREFIX} 接手 TauriTavern 内部请求，custom_url=${body.custom_url}`);
-    return respondWithMMSP(body, resolveAuthorization(init?.headers, body), init?.signal);
+    return respondWithMMSP(body, await resolveAuthorization(init?.headers, body), init?.signal);
 }
 
 /** TauriTavern 的模型列表请求也走内部路由，MMSP 的 /models 恰好是 OpenAI 列表格式。 */
@@ -535,7 +588,7 @@ async function handleInternalStatus(url, init) {
     if (!isMSSPBase(body?.custom_url)) {
         return originalFetch(url, init);
     }
-    const authorization = resolveAuthorization(init?.headers, body);
+    const authorization = await resolveAuthorization(init?.headers, body);
     const response = await originalFetch(`${getBaseUrl()}/models`, {
         headers: authorization ? { Authorization: authorization } : {},
     });
